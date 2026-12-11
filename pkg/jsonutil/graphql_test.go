@@ -2,6 +2,7 @@ package jsonutil_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -9,6 +10,23 @@ import (
 	"github.com/hasura/go-graphql-client"
 	"github.com/hasura/go-graphql-client/pkg/jsonutil"
 )
+
+func TestUnmarshalGraphQL_multipleTemplateItems(t *testing.T) {
+	for _, size := range []int{2, 3} {
+		var dst struct{ Stuff [][]string }
+		dst.Stuff = make([][]string, size)
+		for _, input := range []string{`{"stuff":[["new"]]}`, `{"stuff":[]}`} {
+			err := jsonutil.UnmarshalGraphQL([]byte(input), &dst)
+			want := fmt.Sprintf(
+				"destination slice has %d items; reset it to length 0 or provide a single template item",
+				size,
+			)
+			if err == nil || err.Error() != want {
+				t.Errorf("length %d, input %s: got %v, want %q", size, input, err, want)
+			}
+		}
+	}
+}
 
 func TestUnmarshalGraphQL(t *testing.T) {
 	/*

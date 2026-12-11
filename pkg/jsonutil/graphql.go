@@ -359,8 +359,11 @@ func (d *decoder) decode() error { //nolint:funlen
 					case 1:
 						// if there is a template, we need to keep it at index 0
 						newSlice = reflect.Append(newSlice, v.Index(0))
-					case 2:
-						return fmt.Errorf("template slice can only have 1 item, got %d", v.Len())
+					default:
+						return fmt.Errorf(
+							"destination slice has %d items; reset it to length 0 or provide a single template item",
+							v.Len(),
+						)
 					}
 
 					v.Set(newSlice)
