@@ -25,15 +25,10 @@ linters:
     - containedctx
     - maintidx
     - noinlineerr
+    - exhaustruct_v5
+    - exhaustive
+    - goconst
   settings:
-    exhaustive:
-      # Program elements to check for exhaustiveness.
-      check:
-        - switch
-        - map
-      # Presence of "default" case in switch statements satisfies exhaustiveness,
-      # even if all enum members are not listed.
-      default-signifies-exhaustive: true
     cyclop:
       max-complexity: 70
     revive:

@@ -235,12 +235,12 @@ func writeArgumentType(w io.Writer, t reflect.Type, v any, value bool) {
 	if t.Implements(graphqlTypeInterface) {
 		var graphqlType GraphQLType
 		var ok bool
-		value = t.Kind() != reflect.Ptr
+		value = t.Kind() != reflect.Pointer
 
 		switch {
 		case v != nil:
 			graphqlType, ok = v.(GraphQLType)
-		case t.Kind() == reflect.Ptr:
+		case t.Kind() == reflect.Pointer:
 			graphqlType, ok = reflect.New(t.Elem()).Interface().(GraphQLType)
 		default:
 			graphqlType, ok = reflect.Zero(t).Interface().(GraphQLType)
@@ -257,7 +257,7 @@ func writeArgumentType(w io.Writer, t reflect.Type, v any, value bool) {
 		}
 	}
 
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		// Pointer is an optional type, so no "!" at the end of the pointer's underlying type.
 		writeArgumentType(w, t.Elem(), v, false)
 
@@ -311,7 +311,7 @@ func query(v any) (string, error) {
 // If inline is true, the struct fields of t are inlined into parent struct.
 func writeQuery(w io.Writer, t reflect.Type, v reflect.Value, inline bool) error {
 	switch t.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		err := writeQuery(w, t.Elem(), ElemSafe(v), false)
 		if err != nil {
 			return fmt.Errorf("failed to write query for ptr `%v`: %w", t, err)
