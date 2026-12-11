@@ -39,8 +39,7 @@ jobs:
       - name: Go coverage format
         if: ${{ github.event_name == 'pull_request' && github.repository == 'hasura/go-graphql-client' }}
         run: |
-          go get github.com/boumenot/gocover-cobertura
-          go install github.com/boumenot/gocover-cobertura
+          go install github.com/boumenot/gocover-cobertura@v1.4.0
           go tool covdata textfmt -i=./coverage/subscription,./coverage/graphql -o ./coverage/coverage.out
           gocover-cobertura < ./coverage/coverage.out > coverage.xml
       - name: Code Coverage Summary Report
