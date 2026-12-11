@@ -86,7 +86,7 @@ func (s stack) TopValue() reflect.Value {
 // Decode decodes a single JSON value from d.tokenizer into v.
 func (d *decoder) Decode(v any) error {
 	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Ptr {
+	if rv.Kind() != reflect.Pointer {
 		return fmt.Errorf("cannot decode into non-pointer %T", v)
 	}
 
@@ -130,7 +130,7 @@ func (d *decoder) decode() error { //nolint:funlen
 			for i := range d.vs {
 				entry := d.vs[i].Top()
 				v := entry.value
-				for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+				for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 					v = v.Elem()
 				}
 
@@ -197,7 +197,7 @@ func (d *decoder) decode() error { //nolint:funlen
 			for i := range d.vs {
 				entry := d.vs[i].Top()
 				v := entry.value
-				for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+				for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 					v = v.Elem()
 				}
 
@@ -277,7 +277,7 @@ func (d *decoder) decode() error { //nolint:funlen
 					v := entry.value
 					frontier[i] = v
 					// TODO: Do this recursively or not? Add a test case if needed.
-					if v.Kind() == reflect.Ptr && v.IsNil() {
+					if v.Kind() == reflect.Pointer && v.IsNil() {
 						v.Set(reflect.New(v.Type().Elem())) // v = new(T).
 					}
 				}
@@ -288,7 +288,7 @@ func (d *decoder) decode() error { //nolint:funlen
 					v := frontier[0]
 					frontier = frontier[1:]
 
-					for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+					for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 						v = v.Elem()
 					}
 
@@ -302,7 +302,7 @@ func (d *decoder) decode() error { //nolint:funlen
 								if isGraphQLFragment(field) {
 									typeName = extractUnionFieldTypeName(field.Tag.Get("graphql"))
 									// Initialize nil pointers in union fields too
-									if fieldVal.Kind() == reflect.Ptr && fieldVal.IsNil() {
+									if fieldVal.Kind() == reflect.Pointer && fieldVal.IsNil() {
 										fieldVal.Set(reflect.New(fieldVal.Type().Elem()))
 									}
 								}
@@ -342,7 +342,7 @@ func (d *decoder) decode() error { //nolint:funlen
 					//}
 
 					// Reset slice to empty (in case it had non-zero initial value).
-					for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+					for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 						v = v.Elem()
 					}
 
@@ -518,7 +518,7 @@ func (d *decoder) filterUnionFieldsByTypeName(typeName string) {
 		} else {
 			// Union field doesn't match - set it to nil if it's a pointer
 			v := entry.value
-			if v.Kind() == reflect.Ptr && v.CanSet() {
+			if v.Kind() == reflect.Pointer && v.CanSet() {
 				v.Set(reflect.Zero(v.Type()))
 			}
 		}
