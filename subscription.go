@@ -350,6 +350,7 @@ func (sc *SubscriptionContext) Close() error {
 	sc.mutex.Lock()
 	if sc.closed {
 		sc.mutex.Unlock()
+
 		return nil
 	}
 	sc.closed = true
@@ -494,6 +495,7 @@ func (sc *SubscriptionContext) run() {
 				if errors.Is(err, errWebsocketReadTimeout) {
 					sc.Log(err, map[string]any{"source": "client"}, GQLConnectionError)
 					sc.reportError(errRestartSubscriptionClient)
+
 					return
 				}
 				// manual EOF check
@@ -1355,6 +1357,7 @@ func (sc *SubscriptionClient) closeSession(expected *SubscriptionContext) error 
 	session := sc.currentSession
 	if sc.getClientStatus() == scStatusClosing || (expected != nil && expected != session) {
 		sc.mutex.Unlock()
+
 		return nil
 	}
 	sc.setClientStatus(scStatusClosing)
@@ -1446,6 +1449,7 @@ func (sc *SubscriptionClient) initNewSession(ctx context.Context) (*Subscription
 	if sc.runCtx != ctx || sc.getClientStatus() == scStatusClosing || ctx.Err() != nil {
 		sc.mutex.Unlock()
 		_ = subContext.Close()
+
 		return nil, context.Canceled
 	}
 	sc.currentSession = subContext
@@ -1603,8 +1607,10 @@ func (wh *WebsocketHandler) ReadJSON(v any) error {
 	err := wsjson.Read(ctx, wh.Conn, v)
 	if !timer.Stop() {
 		<-timedOut
+
 		return errWebsocketReadTimeout
 	}
+
 	return err
 }
 
