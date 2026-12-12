@@ -227,6 +227,205 @@ func TestUnmarshalGraphQL_arrayReset(t *testing.T) {
 	}
 }
 
+// Issue https://github.com/hasura/go-graphql-client/issues/183.
+// Reusing a result variable must work regardless of its current length.
+func TestUnmarshalGraphQL_reusedDestinationSlice(t *testing.T) {
+	for _, size := range []int{0, 1, 2, 3} {
+		for _, tc := range []struct {
+			input string
+			want  [][]string
+		}{
+			{`{"stuff":[["a"],["b","c"]]}`, [][]string{{"a"}, {"b", "c"}}},
+			{`{"stuff":[]}`, [][]string{}},
+		} {
+			var got struct{ Stuff [][]string }
+			got.Stuff = make([][]string, size)
+
+			err := jsonutil.UnmarshalGraphQL([]byte(tc.input), &got)
+			if err != nil {
+				t.Fatalf("length %d, input %s: %v", size, tc.input, err)
+			}
+
+			if !reflect.DeepEqual(got.Stuff, tc.want) {
+				t.Errorf("length %d, input %s: got %v, want %v", size, tc.input, got.Stuff, tc.want)
+			}
+		}
+	}
+}
+
+// Leftover items in a reused destination must not be shared between decoded items.
+func TestUnmarshalGraphQL_reusedDestinationPointers(t *testing.T) {
+	type profile struct{ Bio string }
+
+	type user struct {
+		Name    string
+		Profile *profile
+	}
+
+	t.Run("values", func(t *testing.T) {
+		var got struct{ Users []user }
+
+		for _, input := range []string{
+			`{"users":[{"name":"a","profile":{"bio":"A"}}]}`,
+			`{"users":[{"name":"x","profile":{"bio":"X"}},{"name":"y","profile":{"bio":"Y"}}]}`,
+		} {
+			if err := jsonutil.UnmarshalGraphQL([]byte(input), &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		want := []user{{"x", &profile{"X"}}, {"y", &profile{"Y"}}}
+		if !reflect.DeepEqual(got.Users, want) {
+			t.Errorf(
+				"got %+v %+v, want %+v %+v",
+				*got.Users[0].Profile,
+				*got.Users[1].Profile,
+				*want[0].Profile,
+				*want[1].Profile,
+			)
+		}
+
+		if got.Users[0].Profile == got.Users[1].Profile {
+			t.Error("decoded items share a profile pointer")
+		}
+	})
+
+	t.Run("pointers", func(t *testing.T) {
+		var got struct{ Users []*user }
+
+		err := jsonutil.UnmarshalGraphQL(
+			[]byte(`{"users":[{"name":"a","profile":{"bio":"A"}}]}`),
+			&got,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		previous := got.Users
+
+		err = jsonutil.UnmarshalGraphQL(
+			[]byte(`{"users":[{"name":"x","profile":{"bio":"X"}},{"name":"y","profile":null}]}`),
+			&got,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := []*user{{"x", &profile{"X"}}, {"y", nil}}
+		if !reflect.DeepEqual(got.Users, want) {
+			t.Errorf("got %+v %+v, want %+v %+v", *got.Users[0], *got.Users[1], *want[0], *want[1])
+		}
+
+		if got.Users[0] == got.Users[1] {
+			t.Error("decoded items share a pointer")
+		}
+
+		if wantPrevious := []*user{
+			{"a", &profile{"A"}},
+		}; !reflect.DeepEqual(
+			previous,
+			wantPrevious,
+		) {
+			t.Errorf("previous result was modified: %+v", *previous[0])
+		}
+	})
+
+	t.Run("nested slices", func(t *testing.T) {
+		var got struct{ Users []struct{ Tags []string } }
+
+		for _, input := range []string{
+			`{"users":[{"tags":["a","b"]},{"tags":["c"]}]}`,
+			`{"users":[{"tags":["x"]},{"tags":[]},{"tags":["y","z"]}]}`,
+		} {
+			if err := jsonutil.UnmarshalGraphQL([]byte(input), &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		want := []struct{ Tags []string }{{[]string{"x"}}, {[]string{}}, {[]string{"y", "z"}}}
+		if !reflect.DeepEqual(got.Users, want) {
+			t.Errorf("got %+v, want %+v", got.Users, want)
+		}
+	})
+}
+
+// Element types whose shape lives in the value still use index 0 as the template.
+func TestUnmarshalGraphQL_valueTemplates(t *testing.T) {
+	t.Run("interface", func(t *testing.T) {
+		got := struct{ Foo []any }{Foo: []any{0}}
+
+		err := jsonutil.UnmarshalGraphQL([]byte(`{"foo":[1,2]}`), &got)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if want := []any{1, 2}; !reflect.DeepEqual(got.Foo, want) {
+			t.Errorf("got %#v, want %#v", got.Foo, want)
+		}
+	})
+
+	t.Run("struct containing an ordered map", func(t *testing.T) {
+		type item struct{ M [][2]any }
+
+		got := struct{ Items []item }{Items: []item{{M: [][2]any{{"name", ""}}}}}
+
+		err := jsonutil.UnmarshalGraphQL([]byte(`{"items":[{"m":{"name":"a"}}]}`), &got)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if want := []item{{M: [][2]any{{"name", "a"}}}}; !reflect.DeepEqual(got.Items, want) {
+			t.Errorf("got %v, want %v", got.Items, want)
+		}
+	})
+
+	t.Run("multiple templates", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			dst  any
+			want string
+		}{
+			{
+				"interface",
+				&struct{ Foo []any }{Foo: []any{0, "string"}},
+				"template slice of []interface {} can only have 1 item, got 2; reset it to a single template item",
+			},
+			{
+				"ordered map",
+				&struct{ Foo [][][2]any }{Foo: [][][2]any{{{"name", ""}}, {{"name", ""}}}},
+				"template slice of [][][2]interface {} can only have 1 item, got 2; reset it to a single template item",
+			},
+		} {
+			err := jsonutil.UnmarshalGraphQL([]byte(`{"foo":[]}`), tc.dst)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("%s: got %v, want %q", tc.name, err, tc.want)
+			}
+		}
+	})
+}
+
+func TestUnmarshalGraphQL_recursiveType(t *testing.T) {
+	type node struct {
+		Name     string
+		Children []*node
+	}
+
+	var got struct{ Nodes []node }
+
+	err := jsonutil.UnmarshalGraphQL(
+		[]byte(`{"nodes":[{"name":"a","children":[{"name":"b","children":[]}]}]}`),
+		&got,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []node{{Name: "a", Children: []*node{{Name: "b", Children: []*node{}}}}}
+	if !reflect.DeepEqual(got.Nodes, want) {
+		t.Errorf("got %+v, want %+v", got.Nodes, want)
+	}
+}
+
 func TestUnmarshalGraphQL_objectArray(t *testing.T) {
 	type query struct {
 		Foo []struct {
