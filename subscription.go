@@ -86,6 +86,8 @@ var (
 	ErrWebsocketConnectionIdleTimeout = errors.New("websocket connection idle timeout")
 	// errRestartSubscriptionClient an error to ask the subscription client to restart.
 	errRestartSubscriptionClient = errors.New("restart subscription client")
+	// Keep the timeout cause even if our close handshake succeeds with status 1000.
+	errWebsocketReadTimeout = fmt.Errorf("websocket read: %w", context.DeadlineExceeded)
 )
 
 // OperationMessage represents a subscription operation message.
@@ -345,13 +347,18 @@ func (sc *SubscriptionContext) SetClosed(value bool) {
 
 // Close closes the context and the inner websocket connection if exists.
 func (sc *SubscriptionContext) Close() error {
-	if sc.IsClosed() {
+	sc.mutex.Lock()
+	if sc.closed {
+		sc.mutex.Unlock()
+
 		return nil
 	}
+	sc.closed = true
+	conn := sc.websocketConn
+	sc.mutex.Unlock()
+	defer sc.Cancel()
 
 	var err error
-	sc.SetClosed(true)
-	conn := sc.GetWebsocketConn()
 	sc.Log("closing the current session", map[string]any{
 		"connection_active": conn != nil,
 	}, GQLInternal)
@@ -363,8 +370,6 @@ func (sc *SubscriptionContext) Close() error {
 
 		err = conn.Close()
 	}
-
-	sc.Cancel()
 
 	if errors.Is(err, net.ErrClosed) {
 		return nil
@@ -421,6 +426,9 @@ func (sc *SubscriptionContext) init(parentContext context.Context) error {
 
 		cancel()
 
+		if parentContext.Err() != nil {
+			return parentContext.Err()
+		}
 		if errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -438,7 +446,29 @@ func (sc *SubscriptionContext) init(parentContext context.Context) error {
 			},
 			GQLInternal,
 		)
-		time.Sleep(sc.client.retryDelay)
+		if err := waitSubscriptionRetry(parentContext, sc.client.retryDelay); err != nil {
+			return err
+		}
+	}
+}
+
+func waitSubscriptionRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// reportError associates transport and timer errors with their session so a
+// retiring reader cannot restart a replacement session.
+func (sc *SubscriptionContext) reportError(err error) {
+	select {
+	case sc.client.errorChan <- subscriptionError{session: sc, err: err}:
+	case <-sc.Done():
 	}
 }
 
@@ -450,12 +480,24 @@ func (sc *SubscriptionContext) run() {
 			return
 		default:
 			var message OperationMessage
-			conn := sc.websocketConn
+			conn := sc.GetWebsocketConn()
 			if conn == nil {
 				return
 			}
 
-			if err := conn.ReadJSON(&message); err != nil {
+			err := conn.ReadJSON(&message)
+			if sc.IsClosed() || sc.Err() != nil {
+				return
+			}
+			if err != nil {
+				// A locally initiated handshake may receive status 1000, but
+				// the reason for closing was a read timeout, so reconnect.
+				if errors.Is(err, errWebsocketReadTimeout) {
+					sc.Log(err, map[string]any{"source": "client"}, GQLConnectionError)
+					sc.reportError(errRestartSubscriptionClient)
+
+					return
+				}
 				// manual EOF check
 				if errors.Is(err, io.EOF) || strings.Contains(err.Error(), "EOF") ||
 					errors.Is(err, net.ErrClosed) ||
@@ -463,7 +505,7 @@ func (sc *SubscriptionContext) run() {
 					sc.Log(err.Error(), map[string]any{
 						"source": "client",
 					}, GQLConnectionError)
-					sc.client.errorChan <- errRestartSubscriptionClient
+					sc.reportError(errRestartSubscriptionClient)
 
 					return
 				}
@@ -477,7 +519,7 @@ func (sc *SubscriptionContext) run() {
 				for _, retryCode := range sc.client.retryStatusCodes {
 					if (len(retryCode) == 1 && retryCode[0] == closeStatus) ||
 						(len(retryCode) >= 2 && retryCode[0] <= closeStatus && closeStatus <= retryCode[1]) {
-						sc.client.errorChan <- errRestartSubscriptionClient
+						sc.reportError(errRestartSubscriptionClient)
 
 						return
 					}
@@ -501,16 +543,16 @@ func (sc *SubscriptionContext) run() {
 					sc.Log(err, map[string]any{
 						"source": "server",
 					}, GQL_CONNECTION_ERROR)
-					sc.client.errorChan <- errRestartSubscriptionClient
+					sc.reportError(errRestartSubscriptionClient)
 				case websocket.StatusNormalClosure, websocket.StatusAbnormalClosure:
 					// close event from websocket client, exiting...
-					_ = sc.client.close(sc)
+					_ = sc.client.closeSession(sc)
 				default:
 					// let the user to handle unknown errors manually.
 					sc.Log(err, map[string]any{
 						"source": "server",
 					}, GQL_CONNECTION_ERROR)
-					sc.client.errorChan <- err
+					sc.reportError(err)
 				}
 
 				return
@@ -524,7 +566,7 @@ func (sc *SubscriptionContext) run() {
 
 			execMessage := func() {
 				if err := sc.client.protocol.OnMessage(sc, *sub, message); err != nil {
-					sc.client.errorChan <- err
+					sc.reportError(err)
 				}
 
 				sc.client.checkSubscriptionStatuses(sc)
@@ -554,7 +596,7 @@ func (sc *SubscriptionContext) startWebsocketKeepAlive(c WebsocketConn, interval
 				sc.Log("Failed to ping server", map[string]any{
 					"source": "client",
 				}, GQLInternal)
-				sc.client.errorChan <- errRestartSubscriptionClient
+				sc.reportError(errRestartSubscriptionClient)
 
 				return
 			}
@@ -573,11 +615,12 @@ type (
 
 // Subscription stores the subscription declaration and its state.
 type Subscription struct {
-	id      string
-	key     string
-	payload GraphQLRequestPayload
-	handler func(data []byte, err error)
-	status  SubscriptionStatus
+	id         string
+	key        string
+	payload    GraphQLRequestPayload
+	handler    func(data []byte, err error)
+	rawHandler handlerFunc
+	status     SubscriptionStatus
 }
 
 // GetID returns the subscription ID.
@@ -613,12 +656,18 @@ func (s *Subscription) SetStatus(status SubscriptionStatus) {
 // The ID is newly generated to avoid subscription id conflict errors from the server.
 func (s Subscription) Clone() Subscription {
 	return Subscription{
-		id:      uuid.NewString(),
-		key:     s.key,
-		status:  SubscriptionWaiting,
-		payload: s.payload,
-		handler: s.handler,
+		id:         uuid.NewString(),
+		key:        s.key,
+		status:     SubscriptionWaiting,
+		payload:    s.payload,
+		handler:    s.handler,
+		rawHandler: s.rawHandler,
 	}
+}
+
+type subscriptionError struct {
+	session *SubscriptionContext
+	err     error
 }
 
 // SubscriptionClient is a GraphQL subscription client.
@@ -650,7 +699,8 @@ type SubscriptionClient struct {
 	onError                func(sc *SubscriptionClient, err error) error
 	onSubscriptionComplete func(sub Subscription)
 
-	errorChan chan error
+	errorChan chan subscriptionError
+	runCtx    context.Context
 	cancel    context.CancelFunc
 	mutex     sync.Mutex
 
@@ -669,7 +719,7 @@ func NewSubscriptionClient(url string) *SubscriptionClient {
 		createConn:                      newWebsocketConn,
 		retryTimeout:                    time.Minute,
 		connectionInitialisationTimeout: time.Minute,
-		errorChan:                       make(chan error),
+		errorChan:                       make(chan subscriptionError),
 		protocol:                        protocol,
 		exitWhenNoSubscription:          true,
 		websocketKeepAliveInterval:      0,
@@ -719,7 +769,7 @@ func (sc *SubscriptionClient) GetContext() context.Context {
 func (sc *SubscriptionClient) GetSubscriptions() map[string]Subscription {
 	session := sc.getCurrentSession()
 	if session != nil {
-		return sc.getCurrentSession().GetSubscriptions()
+		return session.GetSubscriptions()
 	}
 
 	return sc.getRawSubscriptions()
@@ -729,7 +779,7 @@ func (sc *SubscriptionClient) GetSubscriptions() map[string]Subscription {
 func (sc *SubscriptionClient) GetSubscription(id string) *Subscription {
 	session := sc.getCurrentSession()
 	if session != nil {
-		return sc.getCurrentSession().GetSubscription(id)
+		return session.GetSubscription(id)
 	}
 
 	return sc.getRawSubscription(id)
@@ -969,13 +1019,6 @@ func (sc *SubscriptionClient) getCurrentSession() *SubscriptionContext {
 	return sc.currentSession
 }
 
-func (sc *SubscriptionClient) setCurrentSession(value *SubscriptionContext) {
-	sc.mutex.Lock()
-	defer sc.mutex.Unlock()
-
-	sc.currentSession = value
-}
-
 // get internal client status.
 func (sc *SubscriptionClient) getClientStatus() int32 {
 	return sc.clientStatus.Load()
@@ -1055,7 +1098,14 @@ func (sc *SubscriptionClient) doRaw(
 			Variables:     variables,
 			OperationName: operationName,
 		},
-		handler: sc.wrapHandler(handler),
+		rawHandler: handler,
+		handler: func(data []byte, err error) {
+			if handlerErr := handler(data, err); handlerErr != nil {
+				if session := sc.getCurrentSession(); session != nil {
+					session.reportError(handlerErr)
+				}
+			}
+		},
 	}
 
 	sc.mutex.Lock()
@@ -1064,6 +1114,7 @@ func (sc *SubscriptionClient) doRaw(
 	sc.mutex.Unlock()
 
 	if currentSession != nil {
+		sub.handler = currentSession.wrapHandler(sub.rawHandler)
 		currentSession.SetSubscription(id, &sub)
 		// if the websocket client is running and acknowledged by the server
 		// start subscription immediately
@@ -1077,10 +1128,10 @@ func (sc *SubscriptionClient) doRaw(
 	return id, nil
 }
 
-func (sc *SubscriptionClient) wrapHandler(fn handlerFunc) func(data []byte, err error) {
+func (sc *SubscriptionContext) wrapHandler(fn handlerFunc) func(data []byte, err error) {
 	return func(data []byte, err error) {
 		if errValue := fn(data, err); errValue != nil {
-			sc.errorChan <- errValue
+			sc.reportError(errValue)
 		}
 	}
 }
@@ -1130,11 +1181,15 @@ func (sc *SubscriptionClient) Run() error {
 // If this function is run with goroutine, it can be stopped after closed.
 func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 	if sc.getClientStatus() == scStatusRunning {
-		_ = sc.close(sc.getCurrentSession())
+		_ = sc.Close()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	sc.cancel = cancel
+	defer cancel()
+	sc.mutex.Lock()
+	sc.runCtx, sc.cancel = ctx, cancel
+	sc.setClientStatus(0)
+	sc.mutex.Unlock()
 
 	subContext, err := sc.initNewSession(ctx)
 	if err != nil {
@@ -1146,6 +1201,7 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 	if sc.connectionInitialisationTimeout > 0 || sc.websocketConnectionIdleTimeout > 0 {
 		go func() {
 			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
 
 			for {
 				select {
@@ -1153,7 +1209,7 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 					return
 				case <-ticker.C:
 					session := sc.getCurrentSession()
-					if session == nil {
+					if session == nil || ctx.Err() != nil {
 						continue
 					}
 
@@ -1165,10 +1221,10 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 						sc.printLog("Connection initialisation timeout", map[string]any{
 							"source": "client",
 						}, GQLInternal)
-						sc.errorChan <- &websocket.CloseError{
+						session.reportError(&websocket.CloseError{
 							Code:   StatusConnectionInitialisationTimeout,
 							Reason: "Connection initialisation timeout",
-						}
+						})
 
 						continue
 					}
@@ -1184,7 +1240,7 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 							},
 							GQLInternal,
 						)
-						sc.errorChan <- ErrWebsocketConnectionIdleTimeout
+						session.reportError(ErrWebsocketConnectionIdleTimeout)
 					}
 				}
 			}
@@ -1194,7 +1250,7 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			err = sc.close(subContext)
+			err = sc.closeSession(subContext)
 			// Check if the cancellation came from the parent context
 			if errors.Is(ctx.Err(), context.Canceled) {
 				// Parent context was canceled, close gracefully without error
@@ -1203,20 +1259,21 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 
 			// Internal cancellation, return error
 			return err
-		case e := <-sc.errorChan:
-			if sc.getClientStatus() == scStatusClosing {
-				return nil
+		case failure := <-sc.errorChan:
+			if failure.session != subContext || sc.getClientStatus() == scStatusClosing {
+				continue
 			}
+			e := failure.err
 
 			// stop the subscription if the error has stop message
 			if errors.Is(e, ErrSubscriptionStopped) {
-				return sc.close(subContext)
+				return sc.closeSession(subContext)
 			}
 
 			if !errors.Is(e, errRestartSubscriptionClient) && sc.onError != nil {
 				// if the user manually catch the error to decide if it can be retried.
 				if err := sc.onError(sc, e); err != nil {
-					_ = sc.close(subContext)
+					_ = sc.closeSession(subContext)
 
 					return err
 				}
@@ -1224,8 +1281,9 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 
 			// if the user doesn't manually catch the error
 			// the client also automatically retries the connection.
-			subContext, err := sc.initNewSession(ctx)
+			nextSession, err := sc.initNewSession(ctx)
 			if err != nil {
+				_ = sc.closeSession(subContext)
 				if errors.Is(err, context.Canceled) {
 					return nil
 				}
@@ -1233,6 +1291,7 @@ func (sc *SubscriptionClient) RunWithContext(ctx context.Context) error {
 				return err
 			}
 
+			subContext = nextSession
 			go subContext.run()
 		}
 	}
@@ -1279,7 +1338,7 @@ func (sc *SubscriptionClient) IsUnauthorized(err error) bool {
 func (sc *SubscriptionClient) GetWebSocketStatusCode(err error) websocket.StatusCode {
 	session := sc.getCurrentSession()
 	if session != nil {
-		conn := sc.currentSession.GetWebsocketConn()
+		conn := session.GetWebsocketConn()
 		if conn != nil {
 			return websocket.StatusCode(conn.GetCloseStatus(err))
 		}
@@ -1290,43 +1349,54 @@ func (sc *SubscriptionClient) GetWebSocketStatusCode(err error) websocket.Status
 
 // Close closes all subscription channel and websocket as well.
 func (sc *SubscriptionClient) Close() error {
-	return sc.close(sc.getCurrentSession())
+	return sc.closeSession(nil)
 }
 
-func (sc *SubscriptionClient) close(session *SubscriptionContext) error {
-	if sc.getClientStatus() == scStatusClosing {
+func (sc *SubscriptionClient) closeSession(expected *SubscriptionContext) error {
+	sc.mutex.Lock()
+	session := sc.currentSession
+	if sc.getClientStatus() == scStatusClosing || (expected != nil && expected != session) {
+		sc.mutex.Unlock()
+
 		return nil
 	}
-
-	sc.printLog("close the subscription client", map[string]any{}, GQLInternal)
-
 	sc.setClientStatus(scStatusClosing)
-	if sc.cancel != nil {
-		sc.cancel()
+	sc.currentSession = nil
+	cancel := sc.cancel
+	sc.mutex.Unlock()
+
+	// Cancelling WebSocket I/O first can close the TCP connection before we
+	// write a Close frame. Cancel this run only after closing the session.
+	if cancel != nil {
+		defer cancel()
 	}
+	sc.printLog("close the subscription client", map[string]any{}, GQLInternal)
 
 	if session == nil {
 		return nil
 	}
 
-	sc.setCurrentSession(nil)
 	unsubscribeErrors := make(map[string]error)
 	conn := session.GetWebsocketConn()
 	if conn == nil {
 		return nil
 	}
 
-	for key, sub := range session.GetSubscriptions() {
-		if sub.status == SubscriptionRunning {
-			if err := sc.protocol.Unsubscribe(session, sub); err != nil &&
-				!errors.Is(err, net.ErrClosed) &&
-				!errors.Is(err, context.Canceled) {
-				unsubscribeErrors[key] = err
+	var protocolCloseError error
+	// An externally cancelled run cannot send GraphQL messages using the
+	// cancelled write context. The transport close has its own timeout.
+	if session.Err() == nil {
+		for key, sub := range session.GetSubscriptions() {
+			if sub.status == SubscriptionRunning {
+				if err := sc.protocol.Unsubscribe(session, sub); err != nil &&
+					!errors.Is(err, net.ErrClosed) &&
+					!errors.Is(err, context.Canceled) {
+					unsubscribeErrors[key] = err
+				}
 			}
 		}
+		protocolCloseError = sc.protocol.Close(session)
 	}
-
-	protocolCloseError := sc.protocol.Close(session)
 	closeError := session.Close()
 
 	if len(unsubscribeErrors) > 0 {
@@ -1349,7 +1419,9 @@ func (sc *SubscriptionClient) initNewSession(ctx context.Context) (*Subscription
 	currentSession := sc.getCurrentSession()
 	if currentSession != nil {
 		_ = currentSession.Close()
-		time.Sleep(sc.retryDelay)
+		if err := waitSubscriptionRetry(ctx, sc.retryDelay); err != nil {
+			return nil, err
+		}
 	}
 
 	subContext := &SubscriptionContext{
@@ -1360,6 +1432,7 @@ func (sc *SubscriptionClient) initNewSession(ctx context.Context) (*Subscription
 
 	for key, sub := range sc.getRawSubscriptions() {
 		newSubscription := sub.Clone()
+		newSubscription.handler = subContext.wrapHandler(newSubscription.rawHandler)
 		subContext.SetSubscription(key, &newSubscription)
 	}
 
@@ -1372,12 +1445,20 @@ func (sc *SubscriptionClient) initNewSession(ctx context.Context) (*Subscription
 		return nil, errors.New("the websocket connection hasn't been created")
 	}
 
+	sc.mutex.Lock()
+	if sc.runCtx != ctx || sc.getClientStatus() == scStatusClosing || ctx.Err() != nil {
+		sc.mutex.Unlock()
+		_ = subContext.Close()
+
+		return nil, context.Canceled
+	}
+	sc.currentSession = subContext
+	sc.setClientStatus(scStatusRunning)
+	sc.mutex.Unlock()
+
 	if sc.websocketKeepAliveInterval > 0 {
 		go subContext.startWebsocketKeepAlive(conn, sc.websocketKeepAliveInterval)
 	}
-
-	sc.setCurrentSession(subContext)
-	sc.setClientStatus(scStatusRunning)
 
 	return subContext, nil
 }
@@ -1413,7 +1494,7 @@ func (sc *SubscriptionClient) checkSubscriptionStatuses(session *SubscriptionCon
 		session.Log("no running subscription. exiting...", map[string]any{
 			"source": "client",
 		}, GQLInternal)
-		_ = sc.close(session)
+		_ = sc.closeSession(session)
 	}
 }
 
@@ -1508,10 +1589,29 @@ func (wh *WebsocketHandler) WriteJSON(v any) error {
 
 // ReadJSON implements the function to decode the json message from the server.
 func (wh *WebsocketHandler) ReadJSON(v any) error {
-	ctx, cancel := context.WithTimeout(wh.ctx, wh.readTimeout)
+	// coder/websocket tears down the transport when a read context ends.
+	// Let the session manage cancellation and try the handshake first on a
+	// read timeout. Keep a hard cancellation in case transport I/O stalls.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(wh.ctx))
 	defer cancel()
 
-	return wsjson.Read(ctx, wh.Conn, v)
+	timedOut := make(chan struct{})
+	timer := time.AfterFunc(wh.readTimeout, func() {
+		defer close(timedOut)
+		// coder/websocket Close allows 5s each for writing and waiting for
+		// the peer. Cancel an outstanding read if that budget is exhausted.
+		fallback := time.AfterFunc(10*time.Second, cancel)
+		defer fallback.Stop()
+		_ = wh.Close()
+	})
+	err := wsjson.Read(ctx, wh.Conn, v)
+	if !timer.Stop() {
+		<-timedOut
+
+		return errWebsocketReadTimeout
+	}
+
+	return err
 }
 
 // Ping sends a ping to the peer and waits for a pong.
