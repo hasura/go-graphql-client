@@ -351,16 +351,22 @@ func (d *decoder) decode() error { //nolint:funlen
 					}
 
 					newSlice := reflect.MakeSlice(v.Type(), 0, 0) // v = make(T, 0, 0).
-					switch v.Len() {
-					case 0:
-						// if there is no template we need to create one so that we can
-						// handle both cases (with or without a template) in the same way
+					switch {
+					case v.Len() == 0 || !elemNeedsTemplate(v.Type().Elem()):
+						// Element types whose shape is fully described by the Go type are
+						// decoded from their zero value, so leftover items from a reused
+						// destination are discarded rather than treated as templates.
 						newSlice = reflect.Append(newSlice, reflect.Zero(v.Type().Elem()))
-					case 1:
-						// if there is a template, we need to keep it at index 0
+					case v.Len() == 1:
+						// Ordered maps and interfaces carry their shape in the value, so
+						// the single item at index 0 is the template.
 						newSlice = reflect.Append(newSlice, v.Index(0))
-					case 2:
-						return fmt.Errorf("template slice can only have 1 item, got %d", v.Len())
+					default:
+						return fmt.Errorf(
+							"template slice of %v can only have 1 item, got %d; reset it to a single template item",
+							v.Type(),
+							v.Len(),
+						)
 					}
 
 					v.Set(newSlice)
@@ -400,6 +406,49 @@ func copyTemplate(template reflect.Value) (reflect.Value, error) {
 
 	// don't need to copy regular slice
 	return template, nil
+}
+
+// elemNeedsTemplate reports whether slice elements of type t can only be
+// decoded from a caller-provided template value. Interfaces and ordered maps
+// ([][2]any) carry their GraphQL shape in the value rather than the type, so a
+// zero value cannot stand in for them; any type containing one needs a template.
+func elemNeedsTemplate(t reflect.Type) bool {
+	return needsTemplate(t, map[reflect.Type]bool{})
+}
+
+func needsTemplate(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+
+	seen[t] = true
+
+	switch t.Kind() {
+	case reflect.Interface:
+		return true
+	case reflect.Pointer, reflect.Array:
+		return needsTemplate(t.Elem(), seen)
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Array && t.Elem().Len() == 2 {
+			return true
+		}
+
+		return needsTemplate(t.Elem(), seen)
+	case reflect.Struct:
+		if reflect.PointerTo(t).Implements(reflect.TypeFor[json.Unmarshaler]()) {
+			return false
+		}
+
+		for i := range t.NumField() {
+			f := t.Field(i)
+			// Scalar fields are decoded wholesale from JSON, so they never need a template.
+			if f.IsExported() && !hasScalarTag(f) && needsTemplate(f.Type, seen) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func isOrderedMap(v reflect.Value) bool {
