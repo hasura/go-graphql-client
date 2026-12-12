@@ -18,6 +18,7 @@ Package `graphql` provides a GraphQL client implementation.
 			- [OAuth2](#oauth2)
 		- [Simple Query](#simple-query)
 		- [Arguments and Variables](#arguments-and-variables)
+		- [Field directives](#field-directives)
 		- [Custom scalar tag](#custom-scalar-tag)
 		- [Skip GraphQL field](#skip-graphql-field)
 		- [Inline Fragments](#inline-fragments)
@@ -240,6 +241,25 @@ err := client.Mutate(context.TODO(), &mutation, variables)
 ```
 
 which will set `ship_dimensions` to an object with the properties `ship_width` and `ship_height`.
+
+### Field directives
+
+To add a directive to a field, put it after the field name and any arguments in the `graphql` struct tag. This works for nested fields as well as root fields. Use a GraphQL variable to change the directive's argument per request without changing the tag:
+
+```Go
+var q struct {
+	Human struct {
+		Name   string
+		Height *float64 `graphql:"height(unit: METER) @include(if: $withHeight)"`
+	} `graphql:"human(id: \"1000\")"`
+}
+
+err := client.Query(ctx, &q, map[string]any{"withHeight": true})
+```
+
+With `withHeight` set to `false`, the server omits `height` from the response. `q.Human.Height` stays `nil` when decoding that response into a fresh `q`.
+
+`OptionTypeOperationDirective` is for directives on the operation itself (for example, `@cached`), not for directives on individual fields.
 
 ### Custom scalar tag
 
