@@ -309,7 +309,7 @@ func query(v any) (string, error) {
 
 // writeQuery writes a minified query for t to w.
 // If inline is true, the struct fields of t are inlined into parent struct.
-func writeQuery(w io.Writer, t reflect.Type, v reflect.Value, inline bool) error {
+func writeQuery(w *bytes.Buffer, t reflect.Type, v reflect.Value, inline bool) error {
 	switch t.Kind() {
 	case reflect.Pointer:
 		err := writeQuery(w, t.Elem(), ElemSafe(v), false)
@@ -394,6 +394,14 @@ func writeQuery(w io.Writer, t reflect.Type, v reflect.Value, inline bool) error
 			if !ok {
 				return fmt.Errorf("expected pair (string, %v), got (%v, %v)",
 					val.Type(), key.Type(), val.Type())
+			}
+
+			// Adjacent field names would form a single GraphQL name.
+			if i > 0 {
+				last := w.Bytes()[w.Len()-1]
+				if last != '}' && last != ')' {
+					_ = w.WriteByte(',')
+				}
 			}
 
 			_, _ = io.WriteString(w, keyString)
