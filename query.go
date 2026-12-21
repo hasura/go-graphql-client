@@ -309,7 +309,7 @@ func query(v any) (string, error) {
 
 // writeQuery writes a minified query for t to w.
 // If inline is true, the struct fields of t are inlined into parent struct.
-func writeQuery(w *bytes.Buffer, t reflect.Type, v reflect.Value, inline bool) error {
+func writeQuery(w io.Writer, t reflect.Type, v reflect.Value, inline bool) error {
 	switch t.Kind() {
 	case reflect.Pointer:
 		err := writeQuery(w, t.Elem(), ElemSafe(v), false)
@@ -385,6 +385,9 @@ func writeQuery(w *bytes.Buffer, t reflect.Type, v reflect.Value, inline bool) e
 		sliceOfPairs := v
 		_, _ = io.WriteString(w, "{")
 
+		// Track the last byte written so adjacent names can be separated.
+		pw := &lastByteWriter{w: w, last: '{'}
+
 		for i := range sliceOfPairs.Len() {
 			pair := sliceOfPairs.Index(i)
 			// it.Value() returns interface{}, so we need to use reflect.ValueOf
@@ -396,16 +399,15 @@ func writeQuery(w *bytes.Buffer, t reflect.Type, v reflect.Value, inline bool) e
 					val.Type(), key.Type(), val.Type())
 			}
 
-			// Adjacent field names would form a single GraphQL name.
-			if i > 0 {
-				last := w.Bytes()[w.Len()-1]
-				if last != '}' && last != ')' {
-					_ = w.WriteByte(',')
-				}
+			// A scalar value writes nothing after its key, so the next key would
+			// merge with it into a single GraphQL name. Insert a comma unless the
+			// previous entry already ended with a punctuator.
+			if i > 0 && pw.last != '}' && pw.last != ')' {
+				_, _ = io.WriteString(pw, ",")
 			}
 
-			_, _ = io.WriteString(w, keyString)
-			err := writeQuery(w, val.Type(), val, false)
+			_, _ = io.WriteString(pw, keyString)
+			err := writeQuery(pw, val.Type(), val, false)
 			if err != nil {
 				return fmt.Errorf("failed to write query for pair[1] `%v`: %w", val.Type(), err)
 			}
@@ -418,6 +420,21 @@ func writeQuery(w *bytes.Buffer, t reflect.Type, v reflect.Value, inline bool) e
 	}
 
 	return nil
+}
+
+// lastByteWriter wraps an io.Writer and records the last byte written to it.
+type lastByteWriter struct {
+	w    io.Writer
+	last byte
+}
+
+func (lw *lastByteWriter) Write(p []byte) (int, error) {
+	n, err := lw.w.Write(p)
+	if n > 0 {
+		lw.last = p[n-1]
+	}
+
+	return n, err
 }
 
 func IndexSafe(v reflect.Value, i int) reflect.Value {
