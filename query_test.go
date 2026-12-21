@@ -390,6 +390,13 @@ func TestConstructMutation(t *testing.T) {
 		},
 		{
 			inV: [][2]interface{}{
+				{"save", new(bool)},
+				{"copy", new(bool)},
+			},
+			want: "mutation{save,copy}",
+		},
+		{
+			inV: [][2]interface{}{
 				{"createUser(login:$login1)", &CreateUser{}},
 				{"deleteUser(login:$login2)", &DeleteUser{}},
 			},
