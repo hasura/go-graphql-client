@@ -341,6 +341,20 @@ func TestConstructQuery(t *testing.T) {
 			}{},
 			want: `{viewer{login,databaseId}}`,
 		},
+		// adjacent scalar fields in an ordered map must stay separate names
+		{
+			inV: struct {
+				Viewer [][2]interface{}
+			}{
+				Viewer: [][2]interface{}{
+					{"login", new(string)},
+					{"name", new(string)},
+					{"repositories(first:1)", struct{ TotalCount int }{}},
+					{"id", new(string)},
+				},
+			},
+			want: `{viewer{login,name,repositories(first:1){totalCount}id}}`,
+		},
 	}
 	for i, tc := range tests {
 		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
@@ -394,6 +408,41 @@ func TestConstructMutation(t *testing.T) {
 				{"copy", new(bool)},
 			},
 			want: "mutation{save,copy}",
+		},
+		// scalar after a struct value: no comma needed after "}"
+		{
+			inV: [][2]interface{}{
+				{"createUser(login:$login1)", &CreateUser{}},
+				{"save", new(bool)},
+				{"copy", new(bool)},
+			},
+			inVariables: map[string]interface{}{
+				"login1": "grihabor",
+			},
+			want: "mutation ($login1:String!){createUser(login:$login1){login}save,copy}",
+		},
+		// scalar after a scalar with arguments: no comma needed after ")"
+		{
+			inV: [][2]interface{}{
+				{"save(id:1)", new(bool)},
+				{"copy", new(bool)},
+				{"remove(id:2)", new(bool)},
+			},
+			want: "mutation{save(id:1)copy,remove(id:2)}",
+		},
+		// scalars inside a nested ordered map
+		{
+			inV: [][2]interface{}{
+				{"user(login:$login1)", [][2]interface{}{
+					{"id", new(string)},
+					{"name", new(string)},
+				}},
+				{"save", new(bool)},
+			},
+			inVariables: map[string]interface{}{
+				"login1": "grihabor",
+			},
+			want: "mutation ($login1:String!){user(login:$login1){id,name}save}",
 		},
 		{
 			inV: [][2]interface{}{
